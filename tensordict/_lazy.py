@@ -2627,19 +2627,23 @@ class LazyStackedTensorDict(TensorDictBase):
         :meth:`_split_index`.
         """
         split = self._split_index(index)
-        if len(split.parts) > 1 and is_tensor_collection(value) and not is_compiling():
+        if len(split.parts) > 1 and is_tensor_collection(value):
             # The pieces are written one member after another. If the value
             # shares memory with these members, as a read of this stack does,
             # a later piece would be read after an earlier one overwrote it.
-            # torch.compile cannot trace the storage of a tensor, so the check
-            # is left out of compiled code.
-            destination = set()
-            for member, _, _ in split.parts:
-                _collect_memory(self.tensordicts[member], destination)
-            source = set()
-            _collect_memory(value, source)
-            if not destination.isdisjoint(source):
+            if is_compiling():
+                # torch.compile cannot trace the storage of a tensor, so
+                # compiled code copies the value whether it shares memory with
+                # the members or not
                 value = value.clone()
+            else:
+                destination = set()
+                for member, _, _ in split.parts:
+                    _collect_memory(self.tensordicts[member], destination)
+                source = set()
+                _collect_memory(value, source)
+                if not destination.isdisjoint(source):
+                    value = value.clone()
         if split.kind == _MEMBER:
             ((member, member_index, _),) = split.parts
             yield member, member_index, value

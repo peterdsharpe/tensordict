@@ -1138,6 +1138,40 @@ class TestTD:
         result = torch.compile(write_scalar, fullgraph=True, mode=mode)(make())
         assert (result.to_tensordict() == expected.to_tensordict()).all()
 
+    @pytest.mark.parametrize(
+        "write", ["setitem_list", "setitem_range", "setitem_slice", "update_at_list"]
+    )
+    @pytest.mark.parametrize("stack_dim", [0, 1])
+    def test_lazy_stack_write_read_of_itself(self, write, stack_dim, mode):
+        # #3927: a compiled write into a lazy stack of a list read of the
+        # same stack read members that the write had already overwritten
+        def make():
+            td = TensorDict(
+                a=torch.arange(24.0).reshape(3, 4, 2),
+                b={"c": torch.arange(12).reshape(3, 4)},
+                batch_size=[3, 4],
+            )
+            return lazy_stack(list(td.unbind(stack_dim)), stack_dim)
+
+        def at(index):
+            return index if stack_dim == 0 else (slice(None), index)
+
+        def swap(td):
+            source = td[at([2, 0])]
+            if write == "setitem_list":
+                td[at([0, 2])] = source
+            elif write == "setitem_range":
+                td[at(range(0, 3, 2))] = source
+            elif write == "setitem_slice":
+                td[at(slice(0, 3, 2))] = source
+            else:
+                td.update_at_(source, at([0, 2]))
+            return td
+
+        expected = swap(make())
+        result = torch.compile(swap, fullgraph=True, mode=mode)(make())
+        assert (result.to_tensordict() == expected.to_tensordict()).all()
+
     def test_stack(self, mode):
         def stack_tds(td0, td1):
             # return TensorDict.stack([td0, td1])
