@@ -1,5 +1,5 @@
 {
-  "last_updated": "2026-12-19T11:13:30.520476+00:00",
+  "last_updated": "2026-12-19T20:38:17.239598+00:00",
   "stats": {
     "last_7_days": {
       "days": 7,
@@ -22,7 +22,7 @@
     {
       "date": "2026-12-19",
       "orchestrator_ran": true,
-      "orchestrator_status": "pending",
+      "orchestrator_status": "queued",
       "orchestrator_url": "https://github.com/peterdsharpe/tensordict/actions/runs/50480393179",
       "orchestrator_run_id": 50480393179,
       "workflows": {
