@@ -9,7 +9,8 @@ jobs:
       matrix:
         os: [windows-latest, ubuntu-24.04-arm]
         case:
-          - {name: main, repo: pytorch/tensordict, ref: 693c2f4867a1f5989ab823261a2e1977f72e5b02, fix: ""}
+          - {name: branch, repo: peterdsharpe/tensordict, ref: 401bd0857ade00b1afc3b0704dfa4d016e245d06, fix: ""}
+          - {name: branch with fix-issue-4100, repo: peterdsharpe/tensordict, ref: 401bd0857ade00b1afc3b0704dfa4d016e245d06, fix: fix-issue-4100}
     name: ${{ matrix.case.name }} (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 60
