@@ -2,30 +2,56 @@ name: Nightly subset probe
 on: push
 permissions:
   contents: read
-# The needs and the conditions of nightly_build.yml after the last commit, with a red test-subset.
 jobs:
-  build-wheel:
-    runs-on: ubuntu-latest
-    steps:
-      - run: "true"
-  test-wheel:
-    needs: build-wheel
-    continue-on-error: true
-    runs-on: ubuntu-latest
-    steps:
-      - run: sleep 20
-  test-subset:
-    needs: build-wheel
+  subset:
     strategy:
       fail-fast: false
       matrix:
-        os: [a, b]
-    runs-on: ubuntu-latest
+        os: [windows-latest, ubuntu-24.04-arm]
+        case:
+          - {name: main, repo: pytorch/tensordict, ref: 5b71ef461a3d31296a0ad0cbc4a7e223381c6982, fix: ""}
+          - {name: branch, repo: peterdsharpe/tensordict, ref: c5e1db7bdfe4860d3e9ffb628ddd8fdc62b91bcf, fix: ""}
+    name: ${{ matrix.case.name }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
     steps:
-      - run: test ${{ matrix.os }} = b
-  upload-wheel:
-    if: ${{ github.repository_owner == 'peterdsharpe' && (github.event_name == 'push' || github.event_name == 'schedule') }}
-    needs: test-wheel
-    runs-on: ubuntu-latest
-    steps:
-      - run: echo uploaded
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.case.repo }}
+          ref: ${{ matrix.case.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge the fix
+        if: matrix.case.fix != ''
+        run: |
+          git fetch https://github.com/peterdsharpe/tensordict ${{ matrix.case.fix }}
+          git -c user.name=probe -c user.email=probe@example.com merge --no-edit FETCH_HEAD
+      - uses: actions/checkout@v4
+        with:
+          path: probe
+          persist-credentials: false
+      - name: Take the steps of the nightly job from its workflow
+        run: |
+          git log --oneline -3
+          python -m pip install pyyaml build
+          python probe/steps.py
+          rm -rf probe
+      - name: Build the wheel
+        run: |
+          sed -i 's/name = "tensordict"/name = "tensordict-nightly"/' pyproject.toml
+          SETUPTOOLS_SCM_PRETEND_VERSION=$(date +%Y.%m.%d) python -m build --wheel --outdir wheels
+          git checkout pyproject.toml
+          rm -rf build ./*.egg-info
+          git status --short
+      - name: Install PyTorch
+        run: bash -e "$RUNNER_TEMP/0.sh"
+      - name: Install the wheel and the test dependencies
+        run: bash -e "$RUNNER_TEMP/1.sh"
+      - name: Run the tests
+        run: bash -e "$RUNNER_TEMP/2.sh"
