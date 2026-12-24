@@ -7,12 +7,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [windows-latest, ubuntu-latest]
-        tensordict: ["git+https://github.com/pytorch/tensordict@693c2f4867", "tensordict==0.16.1", "tensordict==0.16.0", "tensordict==0.15.7"]
-        torch: ["2.16.0"]
-        include:
-          - {os: windows-latest, tensordict: "tensordict==0.16.1", torch: "2.11.0"}
-          - {os: windows-latest, tensordict: "tensordict==0.16.1", torch: "2.15.0"}
+        os: [windows-latest, macos-latest]
+        tensordict: ["git+https://github.com/pytorch/tensordict@693c2f4867", "tensordict==0.16.1"]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 30
     steps:
@@ -22,7 +18,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python -m pip install torch==${{ matrix.torch }} --index-url https://download.pytorch.org/whl/cpu
+      - run: python -m pip install torch==2.16.0 --index-url https://download.pytorch.org/whl/cpu
       - run: python -m pip install "${{ matrix.tensordict }}" h5py numpy
+      - run: python -W ignore workaround.py
       - run: python -W ignore repro.py
-      - run: python -m pip freeze
