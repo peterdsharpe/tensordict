@@ -1,0 +1,56 @@
+name: Nightly subset probe
+on: push
+permissions:
+  contents: read
+jobs:
+  subset:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-24.04-arm]
+        case:
+          - {name: main, repo: pytorch/tensordict, ref: 693c2f4867a1f5989ab823261a2e1977f72e5b02, fix: ""}
+    name: ${{ matrix.case.name }} (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/checkout@v4
+        with:
+          repository: ${{ matrix.case.repo }}
+          ref: ${{ matrix.case.ref }}
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Merge the fix
+        if: matrix.case.fix != ''
+        run: |
+          git fetch https://github.com/peterdsharpe/tensordict ${{ matrix.case.fix }}
+          git -c user.name=probe -c user.email=probe@example.com merge --no-edit FETCH_HEAD
+      - uses: actions/checkout@v4
+        with:
+          path: probe
+          persist-credentials: false
+      - name: Take the steps of the nightly job from its workflow
+        run: |
+          git log --oneline -3
+          python -m pip install pyyaml build
+          python probe/steps.py
+          rm -rf probe
+      - name: Build the wheel
+        run: |
+          sed -i 's/name = "tensordict"/name = "tensordict-nightly"/' pyproject.toml
+          SETUPTOOLS_SCM_PRETEND_VERSION=$(date +%Y.%m.%d) python -m build --wheel --outdir wheels
+          git checkout pyproject.toml
+          rm -rf build ./*.egg-info
+          git status --short
+      - name: Install PyTorch
+        run: bash -e "$RUNNER_TEMP/0.sh"
+      - name: Install the wheel and the test dependencies
+        run: bash -e "$RUNNER_TEMP/1.sh"
+      - name: Run the tests
+        run: bash -e "$RUNNER_TEMP/2.sh"
