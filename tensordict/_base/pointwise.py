@@ -89,6 +89,8 @@ def _values_per_leaf(td: TensorCollection, keys: list, other: Any, beside: Any) 
             and beside.batch_size != td.batch_size
             and _has_lazy_stack(beside)
         )
+        # each member of a lazy stack gets the whole of it: this raises, as before
+        and not getattr(beside, "_is_whole", False)
     ):
         return [other] * len(keys)
     return other

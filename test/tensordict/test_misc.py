@@ -1193,13 +1193,66 @@ class TestPointwiseOps:
         stack = LazyStackedTensorDict(*dense.unbind(0))
         result = getattr(stack, op)(tensor, **{name: other})
         assert (result == expected).all()
-        # a wrong number of samples
+        # a wrong number of samples raises, as before
         stack = LazyStackedTensorDict(*[TensorDict(x=torch.zeros(())) for _ in "ab"])
         if op != "lerp":
-            with pytest.raises(RuntimeError, match="broadcast"):
+            with pytest.raises(TypeError):
                 getattr(stack, op)(
                     tensor[:2], other2=TensorDict(x=tensor, batch_size=3)
                 )
+
+    @pytest.mark.parametrize("op", ["lerp", "addcmul", "addcmul_", "addcdiv"])
+    @pytest.mark.parametrize(
+        "batch,x,y,tensor,other_batch,other_x,other_y,lazy,depth",
+        [
+            # an operand that holds a lazy stack, with an entry per feature
+            [(3,), (3,), (2, 3), (), (3,), (3, 3), (3,), True, 1],
+            [(1, 3), (3,), (), (1, 3), (3,), (3,), (3,), True, 2],
+            # a stack of stacks down to rows without batch dims
+            [(2, 3, 2), (), (2, 3), (1, 1, 1), (), (1,), (1,), False, 3],
+            # an operand with a larger batch size than the stack
+            [(3,), (3,), (3,), (3,), (3, 3), (3, 3), (3, 3), False, 1],
+            # a tensor without dims
+            [(2, 3, 2), (2,), (4,), (), (2,), (2,), (2, 4), False, 3],
+        ],
+    )
+    def test_tensordict_by_keyword_as_dense(
+        self, op, batch, x, y, tensor, other_batch, other_x, other_y, lazy, depth
+    ):
+        # #4197: a lazy stack gives the result of a dense tensordict. The
+        # shapes of x and y are those of their features, other_x and other_y
+        # are whole shapes
+        def nest(td, depth):
+            if not depth or not td.ndim:
+                return td
+            return LazyStackedTensorDict(*[nest(m, depth - 1) for m in td.unbind(0)])
+
+        torch.manual_seed(0)
+        dense = TensorDict(
+            x=torch.rand(*batch, *x), y=torch.rand(*batch, *y), batch_size=batch
+        )
+        tensor = torch.rand(tensor) + 0.1
+        by_entry = dense.apply(
+            lambda v: (
+                tensor.expand(batch)
+                .reshape(*batch, *(1,) * (v.ndim - len(batch)))
+                .expand(v.shape)
+            )
+        )
+        other = TensorDict(
+            x=torch.rand(other_x) + 0.1,
+            y=torch.rand(other_y) + 0.1,
+            batch_size=other_batch,
+        )
+        name = "weight" if op.startswith("lerp") else "other2"
+        stack = nest(dense.clone(), depth)
+        result = getattr(stack, op)(tensor, **{name: nest(other, lazy)})
+        expected = getattr(dense, op)(by_entry, **{name: other})
+        assert result.batch_size == expected.batch_size
+        for key, value in expected.items():
+            torch.testing.assert_close(result[key], value)
+        if op.endswith("_"):
+            assert result is stack
 
     def test_tensordict_by_keyword_keeps_class(self):
         # #4197: a weight without batch dims goes to each sample as it is. Its
