@@ -5165,8 +5165,11 @@ class TestNonTensorData:
                 return stack.tolist()
             return type(td["s"]), list(td["s"])
 
-        # (the memory-mapped members do not pickle back to the same bytes)
-        self._check_general_path(fn, monkeypatch, round_trip=source != "memmap")
+        # (the memory-mapped and shared members do not pickle back to the same
+        # bytes)
+        self._check_general_path(
+            fn, monkeypatch, round_trip=source not in ("memmap", "shared")
+        )
 
     def test_flat_stack_fast_path_taken(self):
         tc = sys.modules["tensordict.tensorclass"]
