@@ -1428,15 +1428,6 @@ def _maybe_broadcast_other(
         @wraps(func)
         def new_func(self, *others, **kwargs):
             others, args = others[:n_other], others[n_other:]
-            if (
-                lines_up
-                and len(others) == 1
-                and kwargs
-                and getattr(kwargs.get(names[1]), "_by_keyword", None)
-            ):
-                # the part of a lined-up operand, which a member of a lazy stack
-                # gets by keyword: it goes by position again
-                return new_func(self, *others, kwargs.pop(names[1]), **kwargs)
             if keeps_type_error and len(names) == 2:
                 # A tensor without dims next to a tensordict: decided here,
                 # before self is expanded or split. Where it may not go to each
@@ -1681,11 +1672,9 @@ def _maybe_broadcast_other(
                     # member its slice of the operands.
                     stack_dim = self_expand.stack_dim
                     others_split = []
-                    # the keywords of the operands given by keyword
-                    keyword = [None] * len(others)
-                    for i, (other, other_map, flag) in enumerate(
-                        zip(others, others_map, is_operand)
-                    ):
+                    # the keyword of an operand given by keyword
+                    keyword = None
+                    for other, other_map, flag in zip(others, others_map, is_operand):
                         if not flag:
                             others_split.append([other] * self_expand.shape[stack_dim])
                             continue
@@ -1693,7 +1682,7 @@ def _maybe_broadcast_other(
                         if isinstance(other_map, Tensor):
                             others_split.append(parts)
                             continue
-                        keyword[i] = getattr(other, "_by_keyword", None)
+                        keyword = keyword or getattr(other, "_by_keyword", None)
                         if getattr(other, "_is_whole", False) or (
                             keeps_type_error
                             and _line_up(other_map, self_expand, inplace, True) is None
@@ -1708,24 +1697,38 @@ def _maybe_broadcast_other(
                             others_split.append(parts)
                         else:
                             others_split.append(parts)
-                    # an operand given by keyword goes to each member by its
-                    # keyword, as before
-                    if any(keyword):
-                        for parts, name in zip(others_split, keyword):
-                            if name:
-                                for part in parts:
-                                    object.__setattr__(part, "_by_keyword", name)
-                        results = [
-                            _td_method(td, op)(
-                                *[o for o, n in zip(member_others, keyword) if not n],
-                                *args,
-                                **kwargs,
-                                **{n: o for o, n in zip(member_others, keyword) if n},
-                            )
-                            for td, *member_others in zip(
-                                self_expand.tensordicts, *others_split
-                            )
+                    if keyword is not None:
+                        # an operand given by keyword goes to each member by its
+                        # keyword, as before, unless the member's method is
+                        # that of tensordict, which takes it by position
+                        (i,) = [
+                            j
+                            for j, o in enumerate(others)
+                            if getattr(o, "_by_keyword", None) == keyword
                         ]
+                        for part in others_split[i]:
+                            object.__setattr__(part, "_by_keyword", keyword)
+                        results = []
+                        for td, *member_others in zip(
+                            self_expand.tensordicts, *others_split
+                        ):
+                            method = getattr(type(td), op, None)
+                            if getattr(method, "__module__", "").startswith(
+                                "tensordict."
+                            ):
+                                results.append(
+                                    _td_method(td, op)(*member_others, *args, **kwargs)
+                                )
+                            else:
+                                part = member_others.pop(i)
+                                results.append(
+                                    _td_method(td, op)(
+                                        *member_others,
+                                        *args,
+                                        **kwargs,
+                                        **{keyword: part},
+                                    )
+                                )
                     else:
                         results = [
                             _td_method(td, op)(*member_others, *args, **kwargs)
