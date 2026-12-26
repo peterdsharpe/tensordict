@@ -59,7 +59,7 @@ from tensordict._lazy import _GATHER, _where_selects_whole, LazyStackedTensorDic
 from tensordict._nestedkey import NestedKey
 from tensordict._pytree import _register_td_node
 from tensordict._td import is_tensor_collection, NO_DEFAULT, TensorDict, TensorDictBase
-from tensordict._td_memmap import _format_metadata
+from tensordict._td_memmap import _format_metadata, _TOP_LEVEL_SAVE
 from tensordict._tensorcollection import TensorCollection
 from tensordict._torch_func import _POINTWISE_FUNCTIONS, TD_HANDLED_FUNCTIONS
 from tensordict._utils_key_json import json_dumps
@@ -3518,8 +3518,14 @@ def _memmap_(
         else:
             # The worker reads its own copy: a NonTensorData result keeps
             # _non_tensordict, and its _memmap_ writes to it after this call.
+            # absolute: another thread can change the working directory before
+            # the job runs
             futures.append(
-                executor.submit(save_metadata, _non_tensordict=dict(_non_tensordict))
+                executor.submit(
+                    save_metadata,
+                    _non_tensordict=dict(_non_tensordict),
+                    prefix=prefix.absolute(),
+                )
             )
 
         prefix = prefix / "_tensordict"
@@ -3561,6 +3567,9 @@ def _memmap_(
     if not inplace:
         if new_futures:
             concurrent.futures.wait(new_futures)
+            save = _TOP_LEVEL_SAVE.get()
+            if save is not None and prefix is not None and save.new_folder == prefix:
+                save.finish(futures)  # __post_init__ can load the tensors
         result = cls._from_tensordict(td, _non_tensordict)
     else:
         result = self
