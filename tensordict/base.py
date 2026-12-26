@@ -1432,8 +1432,7 @@ def _maybe_broadcast_other(
                 lines_up
                 and len(others) == 1
                 and kwargs
-                and _is_tensor_collection(type(kwargs.get(names[1])))
-                and getattr(kwargs[names[1]], "_by_keyword", None)
+                and getattr(kwargs.get(names[1]), "_by_keyword", None)
             ):
                 # the part of a lined-up operand, which a member of a lazy stack
                 # gets by keyword: it goes by position again
