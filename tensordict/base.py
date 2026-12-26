@@ -1682,7 +1682,9 @@ def _maybe_broadcast_other(
                         if isinstance(other_map, Tensor):
                             others_split.append(parts)
                             continue
-                        keyword = keyword or getattr(other, "_by_keyword", None)
+                        if keyword is None:
+                            keyword = getattr(other, "_by_keyword", None)
+                            at = len(others_split)
                         if getattr(other, "_is_whole", False) or (
                             keeps_type_error
                             and _line_up(other_map, self_expand, inplace, True) is None
@@ -1701,26 +1703,22 @@ def _maybe_broadcast_other(
                         # an operand given by keyword goes to each member by its
                         # keyword, as before, unless the member's method is
                         # that of tensordict, which takes it by position
-                        (i,) = [
-                            j
-                            for j, o in enumerate(others)
-                            if getattr(o, "_by_keyword", None) == keyword
-                        ]
-                        for part in others_split[i]:
-                            object.__setattr__(part, "_by_keyword", keyword)
+                        own = getattr(TensorDictBase, op)
                         results = []
-                        for td, *member_others in zip(
-                            self_expand.tensordicts, *others_split
-                        ):
-                            method = getattr(type(td), op, None)
-                            if getattr(method, "__module__", "").startswith(
-                                "tensordict."
-                            ):
+                        for j, td in enumerate(self_expand.tensordicts):
+                            member_others = [parts[j] for parts in others_split]
+                            if getattr(type(td), op, None) is own:
+                                if isinstance(td, LazyStackedTensorDict):
+                                    # its own members get the part by keyword
+                                    object.__setattr__(
+                                        member_others[at], "_by_keyword", keyword
+                                    )
                                 results.append(
                                     _td_method(td, op)(*member_others, *args, **kwargs)
                                 )
                             else:
-                                part = member_others.pop(i)
+                                part = member_others[at]
+                                del member_others[at]
                                 results.append(
                                     _td_method(td, op)(
                                         *member_others,
