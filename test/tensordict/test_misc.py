@@ -1254,6 +1254,40 @@ class TestPointwiseOps:
         if op.endswith("_"):
             assert result is stack
 
+    @pytest.mark.parametrize("op", ["addcmul", "addcmul_", "addcdiv"])
+    def test_tensordict_by_position_as_dense_or_raises(self, op):
+        # #4194: by position, a tensordict that a dense tensordict pairs alike
+        # gives its result. Another raises the TypeError of a tensor without
+        # dims, as before, where a dense tensordict pairs it from the right.
+        rows = [TensorDict(x=torch.rand(1), y=torch.rand(())) for _ in "ab"]
+        tensor = torch.tensor([2.0, 3.0])
+        other = TensorDict(
+            x=torch.rand(2, 1) + 0.5, y=torch.rand(2) + 0.5, batch_size=[2]
+        )
+        dense = torch.stack(rows)
+        expected = getattr(dense.clone(), op)(
+            TensorDict(x=tensor[:, None], y=tensor, batch_size=[2]), other
+        )
+        result = getattr(LazyStackedTensorDict(*rows), op)(tensor, other)
+        for key in ("x", "y"):
+            torch.testing.assert_close(result[key], expected[key])
+        other = TensorDict(x=torch.rand(2) + 0.5, y=torch.rand(2) + 0.5, batch_size=[2])
+        with pytest.raises(TypeError):
+            getattr(LazyStackedTensorDict(*rows), op)(tensor, other)
+
+    def test_tensordict_by_keyword_raises_where_dense_raises(self):
+        # #4197: a tensordict by keyword that doesn't line up raises the
+        # TypeError of a tensor without dims, as before
+        dense = TensorDict(
+            x=torch.rand(2, 3, 2), y=torch.rand(2, 3, 2, 3), batch_size=[2, 3]
+        )
+        stack = LazyStackedTensorDict(
+            *[LazyStackedTensorDict(*row.unbind(0)) for row in dense.unbind(0)]
+        )
+        other = TensorDict(x=torch.rand(3), y=torch.rand(3, 1), batch_size=[3])
+        with pytest.raises(TypeError):
+            stack.addcmul(torch.tensor(0.5), other2=other)
+
     def test_tensordict_by_keyword_keeps_class(self):
         # #4197: a weight without batch dims goes to each sample as it is. Its
         # __post_init__ ran once more when it was expanded.

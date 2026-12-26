@@ -1288,7 +1288,7 @@ def _fits_batch(shape: torch.Size, batch_size: torch.Size) -> bool:
 
 
 def _line_up(
-    other: TensorDictBase, stack: TensorDictBase, inplace: bool
+    other: TensorDictBase, stack: TensorDictBase, inplace: bool, by_batch: bool = False
 ) -> TensorDictBase | None:
     """The tensordict ``other``, given by keyword, as the operand by position that gives the lazy stack ``stack`` the result of a dense tensordict.
 
@@ -1296,7 +1296,9 @@ def _line_up(
     same key of the dense copy of ``stack``, and is expanded to that shape.
     Returns ``None`` where this is not exact: a key that only one of them
     has, a ragged entry, an entry with more dims than that of ``stack``, or
-    a broadcast that fails or changes the batch dims.
+    a broadcast that fails or changes the batch dims. With ``by_batch``, also
+    where an entry has fewer dims than that of ``stack``: then its batch dims
+    meet those of ``stack``, as by position.
     """
     from tensordict._lazy import _entry_shapes
     from tensordict._td import TensorDict
@@ -1310,6 +1312,8 @@ def _line_up(
     for key, size in dense.items():
         osize = shapes[key]
         if size is None or osize is None or len(osize) > len(size):
+            return None
+        if by_batch and len(osize) != len(size):
             return None
         full = list(size)
         for i in range(1, len(osize) + 1):
@@ -1364,6 +1368,8 @@ def _maybe_broadcast_other(
         )
         # lerp, addcmul, and addcdiv line up a tensordict given by keyword
         lines_up = len(names) == 2 and op != "clamp"
+        # these keep the TypeError of a tensor without dims (see _values_per_leaf)
+        keeps_type_error = op.startswith("addc")
         if not inplace:
             _READING_OPS.add(id(func.__code__))
 
@@ -1604,12 +1610,28 @@ def _maybe_broadcast_other(
                     # The leaves of each member lack the stack dim: give each
                     # member its slice of the operands.
                     stack_dim = self_expand.stack_dim
-                    others_split = [
-                        other.unbind(stack_dim)
-                        if flag
-                        else [other] * self_expand.shape[stack_dim]
-                        for other, flag in zip(others_map, is_operand)
-                    ]
+                    others_split = []
+                    for other, other_map, flag in zip(others, others_map, is_operand):
+                        if not flag:
+                            others_split.append([other] * self_expand.shape[stack_dim])
+                            continue
+                        parts = other_map.unbind(stack_dim)
+                        if isinstance(other_map, Tensor):
+                            others_split.append(parts)
+                        elif getattr(other, "_is_whole", False) or (
+                            keeps_type_error
+                            and _line_up(other_map, self_expand, inplace, True) is None
+                        ):
+                            # A tensor without dims raises the TypeError of
+                            # torch._foreach_addcmul next to it, as before:
+                            # by position, only one that a dense tensordict
+                            # pairs alike returns (#4194).
+                            parts = [_unwrap_tensorclass(p).copy() for p in parts]
+                            for part in parts:
+                                object.__setattr__(part, "_is_whole", True)
+                            others_split.append(parts)
+                        else:
+                            others_split.append(parts)
                     results = [
                         _td_method(td, op)(*member_others, *args, **kwargs)
                         for td, *member_others in zip(
