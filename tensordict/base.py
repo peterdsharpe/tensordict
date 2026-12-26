@@ -57,7 +57,6 @@ from tensordict._base.unsupported import _unsupported
 from tensordict._deprecation import (
     deprecated,
     deprecation_message,
-    warn_deprecated,
     warn_deprecated_env_var,
 )
 from tensordict._indexing import (
@@ -121,10 +120,8 @@ from tensordict.utils import (
     _strtobool,
     _td_fields,
     _unravel_key_to_tuple,
-    _UPDATE_IGNORE_LOCK_WARNED,
     _user_stacklevel,
     _warn_unwritten_copy,
-    _warn_update_ignore_lock,
     _zip_strict,
     capture_non_tensor_stack,
     DeviceType,
@@ -1864,7 +1861,7 @@ def _resolve_tensorclass_type(type_str: str):
     """Import and return a tensorclass from its fully qualified name.
 
     Args:
-        type_str: A dotted path like ``"tensordict.testing.MyData"``.
+        type_str: A dotted path like ``"tensordict._testing.MyDistData"``.
     """
     import importlib
 
@@ -4737,8 +4734,8 @@ def _batch_mismatch_error(
 # - Globals that this module rebinds at run time, such as
 #   _GET_DEFAULTS_TO_NONE and _ACCEPTED_CLASSES, must be read as
 #   tensordict.base.<name>: a mixin that imports one keeps its first value.
-# - Abstract methods, properties, implement_for overloads and methods that
-#   read a rebound global stay in the class below.
+# - Abstract methods, properties and methods that read a rebound global stay
+#   in the class below.
 from tensordict._base.convert import _Conversion
 from tensordict._base.device import _DeviceOps
 from tensordict._base.distributed import _Distributed
@@ -4841,49 +4838,6 @@ def _stored_value(source, dest):
     from tensordict.tensorclass import _stored_non_tensor
 
     return _stored_non_tensor(dest, source)
-
-
-def _update_at_aliases(update_at_: Callable) -> Callable:
-    """Accepts the argument names that the overrides of ``update_at_`` took before 0.15.
-
-    ``LazyStackedTensorDict``, ``NonTensorStack``, ``NonTensorData`` and the
-    tensorclass ``update_at_`` called the index ``index``. ``_SubTensorDict``
-    called the input ``input_dict``, and took
-    ``discard_idx_attr=True`` to write into its source at an index of the
-    source: classes with a ``_update_source_at_`` method still take it.
-    Each of these names warns, and goes in 0.17.
-    """
-
-    @wraps(update_at_)
-    def wrapper(self, *args, **kwargs):
-        if kwargs:
-            if "discard_idx_attr" in kwargs and hasattr(
-                type(self), "_update_source_at_"
-            ):
-                warn_deprecated(
-                    "update_at_(discard_idx_attr=...)",
-                    removal="0.17",
-                    replacement="get_parent_tensordict().update_at_(...)",
-                )
-                if kwargs.pop("discard_idx_attr"):
-                    return self._update_source_at_(*args, **kwargs)
-            if "index" in kwargs and len(args) < 2:
-                warn_deprecated(
-                    "update_at_(index=...)",
-                    removal="0.17",
-                    replacement="update_at_(idx=...)",
-                )
-                kwargs["idx"] = kwargs.pop("index")
-            if "input_dict" in kwargs and not args:
-                warn_deprecated(
-                    "update_at_(input_dict=...)",
-                    removal="0.17",
-                    replacement="update_at_(input_dict_or_td=...)",
-                )
-                kwargs["input_dict_or_td"] = kwargs.pop("input_dict")
-        return update_at_(self, *args, **kwargs)
-
-    return wrapper
 
 
 class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
@@ -8107,7 +8061,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         keys_to_update: Sequence[NestedKey] | None = None,
         is_leaf: Callable[[Type], bool] | None = None,
         update_batch_size: bool = False,
-        ignore_lock: bool = False,
         **kwargs,
     ) -> Self:
         """Writes the entries of a dictionary or another tensordict into the tensordict, and returns ``self``.
@@ -8118,7 +8071,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         Keyword arguments are top-level entries: ``td.update(a=x)`` writes
         ``x`` at ``"a"``, and wins over an entry ``"a"`` of the input. A key
         named like an argument of ``update`` (``clone``, ``inplace``...) must
-        go in the input dictionary.
+        go in the input dictionary, and so must ``"ignore_lock"``, an argument
+        until TensorDict 0.17.
 
         .. warning:: ``update`` is not atomic. If one entry fails (for
             example, its shape does not match the batch size), the entries
@@ -8171,13 +8125,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                 default will change to replacing it as well. A batch size whose
                 leading dims are those of the input (``[2, 3]`` for ``[2]``) is
                 kept. Defaults to ``False``.
-            ignore_lock (bool, optional): deprecated: ``True`` warns, and the
-                argument will be removed in TensorDict 0.17. On a locked
-                :class:`~tensordict.TensorDict`, it does not lift the lock: a
-                new or replaced entry still raises ``RuntimeError``
-                (`#2260 <https://github.com/pytorch/tensordict/issues/2260>`_).
-                Use ``inplace=True``, or unlock the tensordict first, as in
-                ``with td.unlock_(): td.update(other)``. Defaults to ``False``.
             **kwargs: entries to write at the top level, by key.
 
         Returns:
@@ -8213,10 +8160,14 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             >>> sorted(td["nested"].keys())
             ['x', 'y']
         """
-        if ignore_lock and ignore_lock is not _UPDATE_IGNORE_LOCK_WARNED:
-            ignore_lock = _warn_update_ignore_lock()
+        if "ignore_lock" in kwargs:
+            # an argument before 0.17: do not write it as an entry
+            raise TypeError(
+                f"{type(self).__name__}.update() got an unexpected keyword "
+                "argument 'ignore_lock'"
+            )
         if (
-            not (clone or inplace or update_batch_size or ignore_lock)
+            not (clone or inplace or update_batch_size)
             and keys_to_update is None
             and (is_leaf is None or is_leaf is _is_leaf_nontensor)
             and (not kwargs or input_dict_or_td is None)
@@ -8226,7 +8177,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             )
         ):
             return self
-        if not inplace and not ignore_lock and self.is_locked:
+        if not inplace and self.is_locked:
             raise RuntimeError(_LOCK_ERROR)
         if kwargs:
             if input_dict_or_td is None:
@@ -8242,7 +8193,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     keys_to_update=keys_to_update,
                     is_leaf=is_leaf,
                     update_batch_size=update_batch_size,
-                    ignore_lock=ignore_lock,
                 )
                 input_dict_or_td = kwargs
         elif input_dict_or_td is None:
@@ -8264,16 +8214,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             keys_to_update=keys_to_update,
             is_leaf=is_leaf,
             update_batch_size=update_batch_size,
-            ignore_lock=ignore_lock,
         )
 
     def _update_fast(self, source: dict[str, CompatibleType] | T) -> bool:
         """Writes ``source`` into ``self`` without the checks of :meth:`update`, if that is safe, and returns whether it did.
 
         :meth:`update` calls it first, and only when it got default arguments
-        (no ``clone``, ``inplace``, ``keys_to_update``, ``update_batch_size``,
-        ``ignore_lock`` or custom ``is_leaf``, and no kwargs besides a missing
-        source), outside of ``torch.compile``. ``source`` may be ``self``.
+        (no ``clone``, ``inplace``, ``keys_to_update``, ``update_batch_size``
+        or custom ``is_leaf``, and no kwargs besides a missing source), outside
+        of ``torch.compile``. ``source`` may be ``self``.
         The lock has not been checked yet: return ``False`` when ``self`` is
         locked.
         When it returns ``False``, :meth:`update` takes the general path, so a
@@ -8292,14 +8241,13 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         keys_to_update: list[NestedKey] | None,
         is_leaf: Callable[[Type], bool],
         update_batch_size: bool,
-        ignore_lock: bool,
     ) -> Self:
         """Writes the entries of ``input_dict_or_td`` into ``self``: the storage part of :meth:`update`.
 
-        :meth:`update` has warned about ``ignore_lock``, checked the lock,
-        merged the kwargs into ``input_dict_or_td`` and returned for ``None``,
-        ``self`` and an empty ``keys_to_update``. ``input_dict_or_td`` is a
-        dict or a tensor collection, ``is_leaf`` is set and ``keys_to_update``
+        :meth:`update` has checked the lock, merged the kwargs into
+        ``input_dict_or_td`` and returned for ``None``, ``self`` and an empty
+        ``keys_to_update``. ``input_dict_or_td`` is a dict or a tensor
+        collection, ``is_leaf`` is set and ``keys_to_update``
         is ``None`` or the unravelled keys. The base checks the batch size,
         replaces it if ``update_batch_size`` asks for it, and writes each key
         with :meth:`_set_tuple`, merging the sub-tensordicts. Returns ``self``.
@@ -8421,7 +8369,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                             keys_to_update=sub_keys_to_update,
                             non_blocking=non_blocking,
                             update_batch_size=update_batch_size,
-                            ignore_lock=ignore_lock,
                         )
                         if self._nested_reads_return_copies:
                             self._update_write_back(
@@ -8458,7 +8405,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                                     keys_to_update=sub_keys_to_update,
                                     non_blocking=non_blocking,
                                     update_batch_size=update_batch_size,
-                                    ignore_lock=ignore_lock,
                                 ),
                                 validated=True,
                                 inplace=False,
@@ -8476,7 +8422,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                                 non_blocking=non_blocking,
                                 keys_to_update=sub_keys_to_update,
                                 update_batch_size=update_batch_size,
-                                ignore_lock=ignore_lock,
                             )
                             if self._nested_reads_return_copies:
                                 self._update_write_back(
@@ -8664,20 +8609,15 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             False
 
         """
-        if (
-            input_dict_or_td is None
-            and "input_dict" in kwargs
-            and "input_dict" not in self.keys()
-        ):
-            # the name of the argument in _SubTensorDict.update_ before 0.15
-            warn_deprecated(
-                "update_(input_dict=...)",
-                removal="0.17",
-                replacement="update_(input_dict_or_td=...)",
-            )
-            input_dict_or_td = kwargs.pop("input_dict")
         if kwargs:
             if input_dict_or_td is None:
+                if "input_dict" in kwargs and "input_dict" not in self.keys():
+                    # an argument before 0.17: do not read it as an entry,
+                    # which is skipped if another keyword matches
+                    raise TypeError(
+                        f"{type(self).__name__}.update_() got an unexpected "
+                        "keyword argument 'input_dict'"
+                    )
                 input_dict_or_td = kwargs
             elif isinstance(input_dict_or_td, dict):
                 input_dict_or_td = {**input_dict_or_td, **kwargs}
@@ -9190,8 +9130,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
 
         return vals, other_val, finish
 
-    @_update_at_aliases
-    def update_at_(
+    def update_at_(  # ty: ignore[invalid-method-override]  # the stub accepts fewer values
         self,
         input_dict_or_td: dict[str, CompatibleType] | T,
         idx: IndexType,
@@ -9235,10 +9174,6 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         Raises:
             KeyError: if a key of the input is missing from the tensordict.
             RuntimeError: if a value does not fit the shape of its entry.
-
-        .. deprecated:: 0.15
-            The keyword names ``index`` (for ``idx``) and ``input_dict`` (for
-            ``input_dict_or_td``) warn, and will be removed in TensorDict 0.17.
 
         Examples:
             >>> import torch
