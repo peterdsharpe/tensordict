@@ -7449,6 +7449,28 @@ class TestGuardCount:
             mod = torch.export.export(mod, args).module()
         torch.testing.assert_close(mod(*args), expected)
 
+    @pytest.mark.parametrize("mode", ["eager", "compile", "export"])
+    def test_keyword_operand_reaches_nested_members_by_keyword(self, mode):
+        # #4197: also the members of a lazy stack inside a lazy stack
+        class KwTD(TensorDict):
+            def lerp(self, end, *, weight):
+                return super().lerp(end, weight)
+
+        class Mod(torch.nn.Module):
+            def forward(self, x, t, w):
+                stack = lazy_stack(
+                    [lazy_stack([KwTD(x=x[i, j]) for j in range(2)]) for i in range(3)]
+                )
+                return stack.lerp(t, weight=TensorDict(x=w))["x"]
+
+        args = (torch.rand(3, 2), torch.rand(3, 2), torch.tensor(0.3))
+        mod = Mod()
+        if mode == "compile":
+            mod = torch.compile(mod, fullgraph=True)
+        elif mode == "export":
+            mod = torch.export.export(mod, args).module()
+        torch.testing.assert_close(mod(*args), torch.lerp(*args))
+
     def test_contains_key_order_no_recompile(self):
         # `key in td` guards on the key, not on the order of the keys (#2892)
         def fn(td):
