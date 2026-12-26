@@ -7359,6 +7359,36 @@ class TestGuardCount:
             assert result["x"].tolist() == [[0, 5, 10], [0, 10, 20]]
         assert counter.frame_count == 1, f"Recompilation: {counter.frame_count} frames"
 
+    @pytest.mark.parametrize("mode", ["eager", "compile", "export"])
+    @pytest.mark.parametrize("how", ["pos", "0d"])
+    def test_addcmul_of_members_that_override_it(self, mode, how):
+        # #4194: no private keyword reaches a method that a user overrides,
+        # eager, compiled, or exported
+        class MyTD(TensorDict):
+            def addcmul(self, other1, other2, value=1):
+                return super().addcmul(other1, other2, value=value)
+
+        class Mod(torch.nn.Module):
+            def forward(self, x0, x1, t, ox):
+                stack = lazy_stack(
+                    [MyTD(x=x0, batch_size=[3]), MyTD(x=x1, batch_size=[3])]
+                )
+                other = TensorDict(x=ox, batch_size=[2, 3])
+                if how == "pos":
+                    return stack.addcmul(t, other)["x"]
+                return stack.addcmul(t[0, 0], other)["x"]
+
+        args = (torch.rand(3), torch.rand(3), torch.rand(2, 3), torch.rand(2, 3))
+        x = torch.stack(args[:2])
+        t = args[2][0, 0] if how == "0d" else args[2]
+        expected = x + t * args[3]
+        mod = Mod()
+        if mode == "compile":
+            mod = torch.compile(mod, fullgraph=True)
+        elif mode == "export":
+            mod = torch.export.export(mod, args).module()
+        torch.testing.assert_close(mod(*args), expected)
+
     def test_contains_key_order_no_recompile(self):
         # `key in td` guards on the key, not on the order of the keys (#2892)
         def fn(td):

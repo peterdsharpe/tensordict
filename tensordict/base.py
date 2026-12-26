@@ -902,7 +902,11 @@ def _restack(td: TensorDictBase, others: tuple, default: Any) -> tuple:
     result = []
     for other in others:
         if _is_tensor_collection(type(other)):
+            whole = getattr(other, "_is_whole", False)
             other = _restack_like(td, other, drop)
+            if whole:
+                # a new tensordict: it keeps the mark (see _values_per_leaf)
+                object.__setattr__(other, "_is_whole", True)
             for key, val in zip(*other._items_list(True, True)):
                 if ndims.get(key, val.ndim) != val.ndim:
                     return others
@@ -1332,27 +1336,19 @@ def _line_up(
     return result
 
 
-# The keyword that carries, from the first call of addcmul or addcdiv to those
-# on members and slices, whether a tensor without dims may go to each leaf
-# next to a tensordict (see _zero_d_ok).
-_ZERO_D_OK = "_zero_d_ok"
-
-
 def _zero_d_ok(td: TensorDictBase, operands: list, inplace: bool) -> bool:
-    """Whether a tensor without dims among ``operands`` of ``td.addcmul`` or ``addcdiv`` goes to each leaf next to the tensordicts among them (#4197).
+    """Whether a tensor without dims among ``operands`` of ``td.addcmul`` or ``addcdiv`` goes to each leaf next to the tensordict among them (#4197).
 
-    Only where each tensordict has the batch size of ``td``, holds no lazy
+    Only where the tensordict has the batch size of ``td``, holds no lazy
     stack, and pairs each entry with that of ``td`` alike by batch dims and
     from the right. Elsewhere the call raises the ``TypeError`` of
-    ``torch._foreach_addcmul``, as before. Tensors with dims go to the members
-    of a lazy stack in slices (#4194).
+    ``torch._foreach_addcmul``, as before.
     """
-    if not any(isinstance(o, Tensor) and not o.ndim for o in operands):
-        return True
     has_lazy = _has_lazy_stack(td)
     for o in operands:
         if _is_tensor_collection(type(o)) and (
-            o.batch_size != td.batch_size
+            getattr(o, "_is_whole", False)
+            or o.batch_size != td.batch_size
             or _has_lazy_stack(o)
             or (has_lazy and _line_up(o, td, inplace, True) is None)
         ):
@@ -1360,29 +1356,13 @@ def _zero_d_ok(td: TensorDictBase, operands: list, inplace: bool) -> bool:
     return True
 
 
-def _mark_zero_d_ok(
-    td: TensorDictBase, others: tuple, kwargs: dict, names: tuple
-) -> tuple[tuple, dict]:
-    """``others`` and ``kwargs`` with each tensordict next to a tensor without dims replaced by a copy marked ``_zero_d_ok``, which ``_values_per_leaf`` reads."""
-    operands = [*others, *(kwargs.get(n) for n in names[len(others) :])]
-    if not any(isinstance(o, Tensor) and not o.ndim for o in operands):
-        return others, kwargs
-
-    def mark(o):
-        if not _is_tensor_collection(type(o)) or getattr(o, "_is_whole", False):
-            return o
-        if o.batch_size != td.batch_size and _has_lazy_stack(o):
-            # the rows of such a lazy stack would meet the wrong ones
-            return o
-        o = _unwrap_tensorclass(o).copy()
-        object.__setattr__(o, _ZERO_D_OK, True)
+def _as_whole(o: Any) -> Any:
+    """A copy of the tensordict ``o`` marked ``_is_whole``: a tensor without dims next to it, or to its parts, raises (see ``_values_per_leaf``)."""
+    if not _is_tensor_collection(type(o)) or getattr(o, "_is_whole", False):
         return o
-
-    others = tuple(mark(o) for o in others)
-    for n in names[len(others) :]:
-        if n in kwargs:
-            kwargs[n] = mark(kwargs[n])
-    return others, kwargs
+    o = _unwrap_tensorclass(o).copy()
+    object.__setattr__(o, "_is_whole", True)
+    return o
 
 
 def _maybe_broadcast_other(
@@ -1405,8 +1385,6 @@ def _maybe_broadcast_other(
         if torch_op is not None:
             return torch_op(x, *args, **kwargs)
         if isinstance(x, Tensor):
-            if keeps_type_error:
-                kwargs.pop(_ZERO_D_OK, None)
             return getattr(x, op)(*args, **kwargs)
         return _td_method(x, op)(*args, **kwargs)
 
@@ -1451,20 +1429,30 @@ def _maybe_broadcast_other(
         @wraps(func)
         def new_func(self, *others, **kwargs):
             others, args = others[:n_other], others[n_other:]
-            if keeps_type_error and _ZERO_D_OK not in kwargs:
-                # decided once, before self is expanded or split
+            if keeps_type_error and len(names) == 2:
+                # A tensor without dims next to a tensordict: decided here,
+                # before self is expanded or split. Where it may not go to each
+                # leaf, the tensordict and its parts are marked _is_whole.
                 a = others[0] if others else kwargs.get(names[0])
                 b = others[1] if len(others) > 1 else kwargs.get(names[1])
                 if (
-                    isinstance(a, Tensor)
-                    and _is_tensor_collection(type(b))
-                    or isinstance(b, Tensor)
-                    and _is_tensor_collection(type(a))
-                ):
-                    kwargs[_ZERO_D_OK] = _zero_d_ok(self, [a, b], inplace)
+                    (
+                        isinstance(a, Tensor)
+                        and not a.ndim
+                        and _is_tensor_collection(type(b))
+                    )
+                    or (
+                        isinstance(b, Tensor)
+                        and not b.ndim
+                        and _is_tensor_collection(type(a))
+                    )
+                ) and not _zero_d_ok(self, [a, b], inplace):
+                    others = tuple(_as_whole(o) for o in others)
+                    for name in names[len(others) :]:
+                        if name in kwargs:
+                            kwargs[name] = _as_whole(kwargs[name])
             if (
                 lines_up
-                and kwargs.get(_ZERO_D_OK) is not False
                 and len(others) == 1
                 and self._lazy
                 and isinstance(others[0], Tensor)
@@ -1581,16 +1569,7 @@ def _maybe_broadcast_other(
                         )
                         return result
                 try:
-                    if _ZERO_D_OK not in kwargs:
-                        return func(self, *others, *args, **kwargs)
-                    call_kwargs = dict(kwargs)
-                    if call_kwargs.pop(_ZERO_D_OK):
-                        call_others, call_kwargs = _mark_zero_d_ok(
-                            self, others, call_kwargs, names
-                        )
-                    else:
-                        call_others = others
-                    return func(self, *call_others, *args, **call_kwargs)
+                    return func(self, *others, *args, **kwargs)
                 except KeyError:
                     # A lazy stack nested in a dense tensordict gives keys such
                     # as ("n", "0", "a"), which a dense operand lacks (#1932).
@@ -1631,7 +1610,11 @@ def _maybe_broadcast_other(
                     continue
                 # broadcast dims
                 if shape != other.shape:
-                    other = other.expand(shape)
+                    expanded = other.expand(shape)
+                    if getattr(other, "_is_whole", False):
+                        # a new tensordict: it keeps the mark
+                        object.__setattr__(expanded, "_is_whole", True)
+                    other = expanded
                 others_map.append(other)
             if any(isinstance(other, torch.Tensor) for other in others_map):
                 from tensordict._lazy import LazyStackedTensorDict
@@ -1740,13 +1723,18 @@ def _maybe_broadcast_other(
                     is_tensor = [
                         isinstance(other, torch.Tensor) for other in others_map
                     ]
+                    whole = [getattr(o, "_is_whole", False) for o in others_map]
                     return _apply_pointwise(
                         self_expand,
                         lambda x, *xs: leaf_op(
                             x,
                             *[
-                                expand_as_right(other, x) if flag else other
-                                for other, flag in zip(xs, is_tensor)
+                                expand_as_right(other, x)
+                                if flag
+                                else _as_whole(other)
+                                if mark and not isinstance(x, Tensor)
+                                else other
+                                for other, flag, mark in zip(xs, is_tensor, whole)
                             ],
                             *args,
                             **kwargs,
