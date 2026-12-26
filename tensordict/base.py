@@ -1432,7 +1432,8 @@ def _maybe_broadcast_other(
                 lines_up
                 and len(others) == 1
                 and kwargs
-                and getattr(kwargs.get(names[1]), "_by_keyword", None)
+                and _is_tensor_collection(type(kwargs.get(names[1])))
+                and getattr(kwargs[names[1]], "_by_keyword", None)
             ):
                 # the part of a lined-up operand, which a member of a lazy stack
                 # gets by keyword: it goes by position again
@@ -1681,14 +1682,20 @@ def _maybe_broadcast_other(
                     # member its slice of the operands.
                     stack_dim = self_expand.stack_dim
                     others_split = []
-                    for other, other_map, flag in zip(others, others_map, is_operand):
+                    # the keywords of the operands given by keyword
+                    keyword = [None] * len(others)
+                    for i, (other, other_map, flag) in enumerate(
+                        zip(others, others_map, is_operand)
+                    ):
                         if not flag:
                             others_split.append([other] * self_expand.shape[stack_dim])
                             continue
                         parts = other_map.unbind(stack_dim)
                         if isinstance(other_map, Tensor):
                             others_split.append(parts)
-                        elif getattr(other, "_is_whole", False) or (
+                            continue
+                        keyword[i] = getattr(other, "_by_keyword", None)
+                        if getattr(other, "_is_whole", False) or (
                             keeps_type_error
                             and _line_up(other_map, self_expand, inplace, True) is None
                         ):
@@ -1704,7 +1711,6 @@ def _maybe_broadcast_other(
                             others_split.append(parts)
                     # an operand given by keyword goes to each member by its
                     # keyword, as before
-                    keyword = [getattr(o, "_by_keyword", None) for o in others]
                     if any(keyword):
                         for parts, name in zip(others_split, keyword):
                             if name:
