@@ -1170,6 +1170,75 @@ class TestPointwiseOps:
         assert stack.addcmul_(end, other2=other) is stack
         assert stack["x"].tolist() == [6, 11]
 
+    @pytest.mark.parametrize("nested", [False, True])
+    @pytest.mark.parametrize("op", ["lerp", "addcmul", "addcdiv"])
+    def test_tensordict_by_keyword_lines_up_per_entry(self, op, nested):
+        # #4197: as next to a dense tensordict, each entry of the operand
+        # broadcasts from the right: "x" has a weight per sample, "y" one per
+        # feature, though there are as many of them, and "z" one for each value
+        dense = TensorDict(
+            x=torch.rand(3, 3), y=torch.rand(3, 3), z=torch.rand(3, 3), batch_size=[3]
+        )
+        other = TensorDict(
+            x=torch.rand(3, 1), y=torch.rand(3), z=torch.rand(3, 3), batch_size=[3]
+        )
+        tensor = torch.tensor([10.0, 20.0, 30.0])
+        by_entry = dense.apply(lambda x: tensor.view(3, 1).expand(3, 3))
+        if nested:
+            dense, other, by_entry = (
+                TensorDict(n=td, batch_size=[3]) for td in (dense, other, by_entry)
+            )
+        name = "weight" if op == "lerp" else "other2"
+        expected = getattr(dense, op)(by_entry, **{name: other})
+        stack = LazyStackedTensorDict(*dense.unbind(0))
+        result = getattr(stack, op)(tensor, **{name: other})
+        assert (result == expected).all()
+        # a wrong number of samples
+        stack = LazyStackedTensorDict(*[TensorDict(x=torch.zeros(())) for _ in "ab"])
+        if op != "lerp":
+            with pytest.raises(RuntimeError, match="broadcast"):
+                getattr(stack, op)(
+                    tensor[:2], other2=TensorDict(x=tensor, batch_size=3)
+                )
+
+    def test_tensordict_by_keyword_keeps_class(self):
+        # #4197: a weight without batch dims goes to each sample as it is. Its
+        # __post_init__ ran once more when it was expanded.
+        @tensorclass
+        class Weight:
+            x: torch.Tensor
+
+            def __post_init__(self):
+                self.x = torch.sigmoid(self.x)
+
+        stack = LazyStackedTensorDict(*[TensorDict(x=torch.zeros(())) for _ in "ab"])
+        end = torch.tensor([10.0, 20.0])
+        assert stack.lerp(end, weight=Weight(torch.tensor(0.0)))["x"].tolist() == [
+            5,
+            10,
+        ]
+        weight = Weight(torch.zeros(2), batch_size=[2])
+        assert stack.lerp(end, weight=weight)["x"].tolist() == [5, 10]
+
+    def test_lerp__overridden_by_callable(self):
+        # #4194: a decorator written as a class has no __code__
+        class Logged:
+            def __init__(self, method):
+                self.method = method
+
+            def __call__(self, *args, **kwargs):
+                return self.method(*args, **kwargs)
+
+            def __get__(self, obj, cls=None):
+                return self if obj is None else self.method.__get__(obj, cls)
+
+        class LoggedTensorDict(TensorDict):
+            lerp_ = Logged(TensorDict.lerp_)
+
+        td = LoggedTensorDict({"x": torch.zeros(2)}, batch_size=[2])
+        assert td.lerp_(torch.tensor([1.0, 2.0]), 0.5) is td
+        assert td["x"].tolist() == [0.5, 1]
+
     @pytest.mark.parametrize("op", ["maximum", "minimum"])
     @pytest.mark.parametrize("other_type", ["tensordict", "float", "tensor"])
     def test_maximum_minimum_unbatched(self, op, other_type):

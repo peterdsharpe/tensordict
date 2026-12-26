@@ -1287,6 +1287,55 @@ def _fits_batch(shape: torch.Size, batch_size: torch.Size) -> bool:
     )
 
 
+def _like_dense(
+    op: str, other: TensorDictBase, stack: TensorDictBase, shape: torch.Size
+) -> TensorDictBase | None:
+    """The tensordict ``other``, given by keyword, as the operand by position that gives a lazy stack the result of a dense tensordict.
+
+    ``shape`` is the batch size of ``stack``. Each entry broadcasts from the
+    right with that of ``stack``: the dims that reach the batch dims are split
+    among the members, and an entry without such dims, as one weight for each
+    feature, goes whole to each. Returns ``None`` if each member gets all of
+    ``other``.
+    """
+    from tensordict._lazy import _entry_shapes, LazyStackedTensorDict
+
+    other = _unwrap_tensorclass(other)
+    if not other.ndim:
+        # as on main: one value for all members
+        return None
+    if _has_lazy_stack(other):
+        # its entries can't be read as one tensor each: go by the batch size
+        return other if _fits_batch(other.shape, shape) else None
+    row = stack
+    while isinstance(row, LazyStackedTensorDict):
+        row = row.tensordicts[0]
+    dims = {
+        key: len(size) - row.ndim
+        for key, size in _entry_shapes(row).items()
+        if size is not None
+    }
+    # the sizes of each entry of other that meet the batch dims
+    batches = {
+        key: size[: max(len(size) - dims.get(key, len(size) - other.ndim), 0)]
+        for key, size in _entry_shapes(other).items()
+        if size is not None
+    }
+    if not any(batches.values()):
+        return None
+    if not all(_fits_batch(batch, shape) for batch in batches.values()):
+        # by position, this raises; lerp gives each member the whole, as before
+        return None if op == "lerp" else other
+    if all(len(batch) == other.ndim for batch in batches.values()):
+        return other
+
+    def spread(key, value):
+        batch = batches[key if type(key) is tuple else (key,)]
+        return value.expand(*shape, *value.shape[len(batch) :])
+
+    return other._fast_apply(spread, named=True, nested_keys=True, batch_size=shape)
+
+
 def _maybe_broadcast_other(
     op: str, n_other: int = 1, keywords: tuple = ()
 ) -> Callable[[Callable], Callable]:
@@ -1316,8 +1365,9 @@ def _maybe_broadcast_other(
         )
 
     def wrap_func(func):
-        # the names of the operands
-        names = func.__code__.co_varnames[1 : n_other + 1]
+        # the names of the operands (a user's lerp_ can be any callable)
+        code = getattr(func, "__code__", None)
+        names = () if code is None else code.co_varnames[1 : n_other + 1]
         if not inplace:
             _READING_OPS.add(id(func.__code__))
 
@@ -1502,11 +1552,16 @@ def _maybe_broadcast_other(
                     if moved:
                         # Each member gets its part of a tensor, but that of a
                         # tensordict only if it comes by position (#4197).
-                        if all(_fits_batch(kwargs[k].shape, shape) for k in moved):
-                            operands = [kwargs.pop(k) for k in moved]
+                        operands = [
+                            _like_dense(op, kwargs[k], self_expand, shape)
+                            for k in moved
+                        ]
+                        if all(o is not None for o in operands):
+                            for k in moved:
+                                del kwargs[k]
                             return new_func(self, *others, *operands, **kwargs)
-                        # It gets the whole of a tensordict whose batch size
-                        # does not fit, and its members must not split it.
+                        # It gets the whole of the others, and its members must
+                        # not split them.
                         for k in moved:
                             kwargs[k] = _unwrap_tensorclass(kwargs[k]).copy()
                             object.__setattr__(kwargs[k], "_is_whole", True)
