@@ -1344,13 +1344,12 @@ def _zero_d_ok(td: TensorDictBase, operands: list, inplace: bool) -> bool:
     from the right. Elsewhere the call raises the ``TypeError`` of
     ``torch._foreach_addcmul``, as before.
     """
-    has_lazy = _has_lazy_stack(td)
     for o in operands:
         if _is_tensor_collection(type(o)) and (
             getattr(o, "_is_whole", False)
             or o.batch_size != td.batch_size
             or _has_lazy_stack(o)
-            or (has_lazy and _line_up(o, td, inplace, True) is None)
+            or _line_up(o, td, inplace, True) is None
         ):
             return False
     return True

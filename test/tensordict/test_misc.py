@@ -1300,7 +1300,15 @@ class TestPointwiseOps:
             stack.addcmul(torch.tensor(0.5), other2=other)
 
     @pytest.mark.parametrize(
-        "case", ["inplace_other_batch", "both_by_keyword", "lazy_operand", "dense"]
+        "case",
+        [
+            "inplace_other_batch",
+            "both_by_keyword",
+            "lazy_operand",
+            "dense",
+            "dense_no_broadcast",
+            "dense_fewer_dims",
+        ],
     )
     def test_tensor_without_dims_next_to_tensordict_raises(self, case):
         # #4197: a tensor without dims goes to each leaf next to a tensordict
@@ -1327,12 +1335,22 @@ class TestPointwiseOps:
                     TensorDict(y=torch.tensor(10.0)), TensorDict(y=torch.tensor(100.0))
                 )
                 rows.addcmul(t, operand)
-            else:
+            elif case == "dense":
                 dense = TensorDict(x=torch.ones(3), y=torch.ones(3, 4), batch_size=[3])
                 o23 = TensorDict(
                     x=torch.ones(2, 3), y=torch.ones(2, 3, 4), batch_size=[2, 3]
                 )
                 dense.addcmul(other1=o23, other2=t)
+            else:
+                # the same batch size, but entries that don't line up: the
+                # TypeError of main, not torch's RuntimeError
+                if case == "dense_no_broadcast":
+                    dense = TensorDict(x=torch.ones(2, 3), batch_size=[2, 3])
+                    other = TensorDict(x=torch.ones(2, 3, 1), batch_size=[2, 3])
+                else:
+                    dense = TensorDict(x=torch.ones(2, 4), batch_size=[2])
+                    other = TensorDict(x=torch.ones(2), batch_size=[2])
+                dense.addcmul(t, other)
 
     def test_tensor_without_dims_next_to_tensordict_of_same_batch(self):
         # #4194: next to a tensordict with the batch size of self, a tensor
