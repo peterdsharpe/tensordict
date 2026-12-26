@@ -1703,11 +1703,19 @@ def _maybe_broadcast_other(
                         # an operand given by keyword goes to each member by its
                         # keyword, as before, unless the member's method is
                         # that of tensordict, which takes it by position
+                        from tensordict.tensorclass import _wrap_td_method
+
+                        # the methods of tensordict, and those that a
+                        # tensorclass forwards to them
                         own = getattr(TensorDictBase, op)
+                        own_code = _wrap_td_method(op).__code__
                         results = []
                         for j, td in enumerate(self_expand.tensordicts):
                             member_others = [parts[j] for parts in others_split]
-                            if getattr(type(td), op, None) is own:
+                            method = getattr(type(td), op, None)
+                            if method is own or (
+                                getattr(method, "__code__", None) is own_code
+                            ):
                                 if isinstance(td, LazyStackedTensorDict):
                                     # its own members get the part by keyword
                                     object.__setattr__(
