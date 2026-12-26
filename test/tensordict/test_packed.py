@@ -548,6 +548,8 @@ class TestAPI:
             ([7, -1], ValueError, "negative"),
             ([5.5, 0.5], (TypeError, ValueError), None),
             (torch.tensor([3.0, 3.0]), (TypeError, ValueError), None),
+            ([True] * 6, TypeError, "integers"),
+            (torch.ones(6, dtype=torch.bool), TypeError, "integers"),
         ],
         ids=str,
     )
@@ -2713,6 +2715,28 @@ class TestRefusedWrites:
         written = (batch[pos] == 0).all(-1)
         element = batch["atoms"].batch_index
         assert written.equal((element == 1) | (element == 2))
+
+    @pytest.mark.parametrize(
+        "mapping",
+        [collections.UserDict, collections.ChainMap, types.MappingProxyType],
+    )
+    def test_sub_tensordict_takes_any_mapping(self, mapping):
+        # As a dict, once the process has an entry: also into a tensordict without
+        # one, such as a slice of an HDF5 file
+        Packed(_atoms(1))
+        batch = _batch(_samples("tensordict"))
+        plain = TensorDict(
+            x=torch.zeros(4), n=TensorDict(y=torch.zeros(4)), batch_size=[4]
+        )
+        values = (
+            {"x": torch.ones(2), "n": {"y": torch.ones(2)}},
+            {"atoms": batch["atoms"][1:3] * 0, "energy": torch.zeros(2)},
+        )
+        for td, value in zip((plain, batch), values):
+            want = td.clone()
+            want._get_sub_tensordict(slice(1, 3)).update(value)
+            td._get_sub_tensordict(slice(1, 3)).update(mapping(value))
+            _assert_flat(_flat(td), [_flat(want)])
 
     def test_what_a_view_cannot_write(self):
         # An entry has no view, so its fields are not merged

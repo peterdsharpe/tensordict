@@ -91,7 +91,7 @@ energy = batch.bonds.segment_reduce((length - 1) ** 2, "sum")  # [2]
 large = batch[batch.atoms.counts > 4]  # a Crystal of batch_size [1], with its atoms and bonds
 ```
 
-Before 0.17, there is no `Packed`: put the items of all samples in one `TensorClass`, with a field that holds the index of the sample, and sum them with `index_add`, as in [this example](https://docs.pytorch.org/tensordict/0.16/variable_size_batches.html#packed-layout-with-offsets).
+Before 0.17, there is no `Packed`: concatenate the items of all samples, keep the number of the sample of each item, and sum them with `index_add`, as in [this example](https://docs.pytorch.org/tensordict/0.16/variable_size_batches.html#packed-layout-with-offsets). When you concatenate bonds or mesh elements, add the number of the first atom or node of their sample.
 
 Always read bonds, edges, and mesh elements through `global_index`: the stored numbers start at 0 in each sample, so without it you get rows of other samples, and no error. It does not check the range: subtract 1 from numbers that start at 1. Write each method for a batch: it also runs on a single sample. `Packed` is experimental. Nested tensors and padding are [other layouts](https://docs.pytorch.org/tensordict/stable/variable_size_batches.html).
 

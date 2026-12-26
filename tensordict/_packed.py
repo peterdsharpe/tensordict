@@ -543,7 +543,9 @@ class Packed(_NoVmap, TensorDictBase, Generic[T]):
     @staticmethod
     def _parse_counts(counts, n: int, device) -> _Segments:
         given = torch.as_tensor(counts)
-        if given.is_floating_point() and given.numel() or given.is_complex():
+        # not booleans either: a mask given by mistake would count 1 and 0 rows
+        integers = not given.is_floating_point() and given.dtype is not torch.bool
+        if not integers and given.numel() or given.is_complex():
             raise TypeError(f"The counts must be integers, got {given.dtype}.")
         # a copy: the offsets are computed once, and would not follow a change
         counts = given.to(torch.int64, copy=True)

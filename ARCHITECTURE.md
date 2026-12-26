@@ -405,7 +405,7 @@ loses those that no key selects (`_packed_to_update`). A new operation that woul
 lose the counts calls `_refuse_packed`.
 
 Compiled code does the same, at the cost of one guard on `base._PACKED`: a
-function that was compiled before the first entry compiles once more after it.
+function that was compiled before the first entry can compile once more after it.
 The first entry of a process sets the flag, a side effect that a branch of
 `torch.cond` cannot have: there, only a later entry compiles. Compiled code
 compares the counts with `torch._assert_async`, which raises when the code runs.

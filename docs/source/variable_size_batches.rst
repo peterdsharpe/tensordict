@@ -474,11 +474,18 @@ Limits of packed entries
   compile again when a nested one that it only passes on has other keys than
   before, as in ``stack[0] = sample`` with a new nested entry in ``sample``. If
   the keys change with each call, exclude that entry before the call.
+- A compiled function that stacks samples compiles again for each new number of
+  samples, as for any list of tensors, and for each new pattern of samples with
+  0 or 1 rows, as :func:`torch.compile` treats these sizes apart. Once it
+  reaches the limit of compiles, ``fullgraph=True`` raises. Stack the samples
+  outside the compiled function, as a ``DataLoader`` does.
 - If two operands in compiled code have different numbers of rows on a GPU, the
   error is an assertion on the device. As after an index out of range, the
   process cannot use CUDA afterwards.
 - :func:`torch.export` fixes the counts of a batch that the module takes as an
-  input: build the packed entry inside the module.
+  input: build the packed entry inside the module. With ``strict=True``, the
+  module cannot return a batch with a packed entry: export it with
+  ``strict=False``, or return tensors.
 - Under a ``FakeTensorMode``, :class:`~tensordict.Packed` and the load of a saved
   batch raise, because they read the counts. To get the shapes of a saved batch
   without its data, load it with ``device="meta"``.

@@ -1912,11 +1912,11 @@ def _check_packed_operands(td: TensorDictBase, others: Sequence[Any]) -> None:
 
 
 def _stacks_packed(td: Any, keys: Sequence[NestedKey] | None = None) -> bool:
-    """Whether a lazy stack in the tensordict or dict ``td`` holds a :class:`~tensordict.Packed` entry, which the stack does not read.
+    """Whether a lazy stack in the tensordict or mapping ``td`` holds a :class:`~tensordict.Packed` entry, which the stack does not read.
 
     With ``keys``, only an entry of which one of them selects a part counts.
     """
-    if not isinstance(td, dict):
+    if _is_tensor_collection(type(td)):
         td = _unwrap(td)
         if td._members_as_lists() is not None:
             return _holds_packed(td, keys)
