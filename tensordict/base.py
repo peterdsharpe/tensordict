@@ -1332,6 +1332,59 @@ def _line_up(
     return result
 
 
+# The keyword that carries, from the first call of addcmul or addcdiv to those
+# on members and slices, whether a tensor without dims may go to each leaf
+# next to a tensordict (see _zero_d_ok).
+_ZERO_D_OK = "_zero_d_ok"
+
+
+def _zero_d_ok(td: TensorDictBase, operands: list, inplace: bool) -> bool:
+    """Whether a tensor without dims among ``operands`` of ``td.addcmul`` or ``addcdiv`` goes to each leaf next to the tensordicts among them (#4197).
+
+    Only where each tensordict has the batch size of ``td``, holds no lazy
+    stack, and pairs each entry with that of ``td`` alike by batch dims and
+    from the right. Elsewhere the call raises the ``TypeError`` of
+    ``torch._foreach_addcmul``, as before. Tensors with dims go to the members
+    of a lazy stack in slices (#4194).
+    """
+    if not any(isinstance(o, Tensor) and not o.ndim for o in operands):
+        return True
+    has_lazy = _has_lazy_stack(td)
+    for o in operands:
+        if _is_tensor_collection(type(o)) and (
+            o.batch_size != td.batch_size
+            or _has_lazy_stack(o)
+            or (has_lazy and _line_up(o, td, inplace, True) is None)
+        ):
+            return False
+    return True
+
+
+def _mark_zero_d_ok(
+    td: TensorDictBase, others: tuple, kwargs: dict, names: tuple
+) -> tuple[tuple, dict]:
+    """``others`` and ``kwargs`` with each tensordict next to a tensor without dims replaced by a copy marked ``_zero_d_ok``, which ``_values_per_leaf`` reads."""
+    operands = [*others, *(kwargs.get(n) for n in names[len(others) :])]
+    if not any(isinstance(o, Tensor) and not o.ndim for o in operands):
+        return others, kwargs
+
+    def mark(o):
+        if not _is_tensor_collection(type(o)) or getattr(o, "_is_whole", False):
+            return o
+        if o.batch_size != td.batch_size and _has_lazy_stack(o):
+            # the rows of such a lazy stack would meet the wrong ones
+            return o
+        o = _unwrap_tensorclass(o).copy()
+        object.__setattr__(o, _ZERO_D_OK, True)
+        return o
+
+    others = tuple(mark(o) for o in others)
+    for n in names[len(others) :]:
+        if n in kwargs:
+            kwargs[n] = mark(kwargs[n])
+    return others, kwargs
+
+
 def _maybe_broadcast_other(
     op: str, n_other: int = 1, keywords: tuple = ()
 ) -> Callable[[Callable], Callable]:
@@ -1343,6 +1396,8 @@ def _maybe_broadcast_other(
     """
     # add_, mul_, ... are in-place; __eq__, __lt__, ... also end with "_".
     inplace = op.endswith("_") and not op.endswith("__")
+    # these keep the TypeError of a tensor without dims (see _zero_d_ok)
+    keeps_type_error = op.startswith("addc")
     # torch.Tensor has no rsub method: call torch.rsub on the leaves instead.
     torch_op = None if hasattr(torch.Tensor, op) else getattr(torch, op)
 
@@ -1350,6 +1405,8 @@ def _maybe_broadcast_other(
         if torch_op is not None:
             return torch_op(x, *args, **kwargs)
         if isinstance(x, Tensor):
+            if keeps_type_error:
+                kwargs.pop(_ZERO_D_OK, None)
             return getattr(x, op)(*args, **kwargs)
         return _td_method(x, op)(*args, **kwargs)
 
@@ -1368,8 +1425,6 @@ def _maybe_broadcast_other(
         )
         # lerp, addcmul, and addcdiv line up a tensordict given by keyword
         lines_up = len(names) == 2 and op != "clamp"
-        # these keep the TypeError of a tensor without dims (see _values_per_leaf)
-        keeps_type_error = op.startswith("addc")
         if not inplace:
             _READING_OPS.add(id(func.__code__))
 
@@ -1396,8 +1451,20 @@ def _maybe_broadcast_other(
         @wraps(func)
         def new_func(self, *others, **kwargs):
             others, args = others[:n_other], others[n_other:]
+            if keeps_type_error and _ZERO_D_OK not in kwargs:
+                # decided once, before self is expanded or split
+                a = others[0] if others else kwargs.get(names[0])
+                b = others[1] if len(others) > 1 else kwargs.get(names[1])
+                if (
+                    isinstance(a, Tensor)
+                    and _is_tensor_collection(type(b))
+                    or isinstance(b, Tensor)
+                    and _is_tensor_collection(type(a))
+                ):
+                    kwargs[_ZERO_D_OK] = _zero_d_ok(self, [a, b], inplace)
             if (
                 lines_up
+                and kwargs.get(_ZERO_D_OK) is not False
                 and len(others) == 1
                 and self._lazy
                 and isinstance(others[0], Tensor)
@@ -1514,7 +1581,16 @@ def _maybe_broadcast_other(
                         )
                         return result
                 try:
-                    return func(self, *others, *args, **kwargs)
+                    if _ZERO_D_OK not in kwargs:
+                        return func(self, *others, *args, **kwargs)
+                    call_kwargs = dict(kwargs)
+                    if call_kwargs.pop(_ZERO_D_OK):
+                        call_others, call_kwargs = _mark_zero_d_ok(
+                            self, others, call_kwargs, names
+                        )
+                    else:
+                        call_others = others
+                    return func(self, *call_others, *args, **call_kwargs)
                 except KeyError:
                     # A lazy stack nested in a dense tensordict gives keys such
                     # as ("n", "0", "a"), which a dense operand lacks (#1932).

@@ -76,21 +76,19 @@ def _values_per_leaf(td: TensorCollection, keys: list, other: Any, beside: Any) 
     """The operand ``other`` for the leaves ``keys`` of ``td``, as the list that ``torch._foreach_addcmul`` needs.
 
     ``beside`` is the other one of the two operands. A tensor with dims gets here
-    only by keyword. It stays as it is, and raises.
+    only by keyword. It stays as it is, and raises. So does a tensor without
+    dims next to a tensordict, unless the first call marked that tensordict
+    ``_zero_d_ok`` (see ``tensordict.base._zero_d_ok``).
     """
     if _is_tensor_collection(type(other)):
         return _values_by_key(other, keys)
     if (
         isinstance(other, Tensor)
         and not other.ndim
-        # the rows of such a lazy stack would meet the wrong ones: this raises too
-        and not (
-            _is_tensor_collection(type(beside))
-            and beside.batch_size != td.batch_size
-            and _has_lazy_stack(beside)
+        and (
+            not _is_tensor_collection(type(beside))
+            or getattr(beside, "_zero_d_ok", False)
         )
-        # each member of a lazy stack gets the whole of it: this raises, as before
-        and not getattr(beside, "_is_whole", False)
     ):
         return [other] * len(keys)
     return other

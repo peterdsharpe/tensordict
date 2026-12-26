@@ -1097,6 +1097,11 @@ class TestPointwiseOps:
             (make_td(), tensor),
             (scalar, make_td()),
         ):
+            if kind != "dense" and isinstance(b, TensorDictBase):
+                # next to one that holds a lazy stack, it raises, as before
+                with pytest.raises(TypeError):
+                    getattr(make_td(), op)(a, b, value=0.5)
+                continue
             # a tensor lines up with the batch dims
             operands = [
                 x if isinstance(o, TensorDictBase) else o.view(3, 1) if o.ndim else o
@@ -1246,6 +1251,12 @@ class TestPointwiseOps:
         )
         name = "weight" if op.startswith("lerp") else "other2"
         stack = nest(dense.clone(), depth)
+        if not tensor.ndim and op.startswith("addc"):
+            # a tensor without dims raises next to a tensordict of another
+            # batch size or one that holds a lazy stack, as before
+            with pytest.raises(TypeError):
+                getattr(stack, op)(tensor, **{name: nest(other, lazy)})
+            return
         result = getattr(stack, op)(tensor, **{name: nest(other, lazy)})
         expected = getattr(dense, op)(by_entry, **{name: other})
         assert result.batch_size == expected.batch_size
@@ -1287,6 +1298,49 @@ class TestPointwiseOps:
         other = TensorDict(x=torch.rand(3), y=torch.rand(3, 1), batch_size=[3])
         with pytest.raises(TypeError):
             stack.addcmul(torch.tensor(0.5), other2=other)
+
+    @pytest.mark.parametrize(
+        "case", ["inplace_other_batch", "both_by_keyword", "lazy_operand", "dense"]
+    )
+    def test_tensor_without_dims_next_to_tensordict_raises(self, case):
+        # #4197: a tensor without dims goes to each leaf next to a tensordict
+        # only if that has the batch size of self, holds no lazy stack, and
+        # lines up with the entries of a lazy self. Elsewhere it raises, as
+        # before: an in-place call returned a new tensordict, and the others
+        # gave values unlike those of a dense tensordict.
+        t = torch.tensor(3.0)
+        stack = LazyStackedTensorDict(
+            *[TensorDict(x=torch.ones(()), y=torch.ones(4)) for _ in range(1)]
+        )
+        o5 = TensorDict(x=torch.ones(5), y=torch.ones(5, 4), batch_size=[5])
+        with pytest.raises(TypeError):
+            if case == "inplace_other_batch":
+                stack.addcmul_(o5, other2=t)
+            elif case == "both_by_keyword":
+                stack.addcmul(other1=o5, other2=t)
+            elif case == "lazy_operand":
+                rows = LazyStackedTensorDict(
+                    TensorDict(y=torch.tensor([1.0, 2.0])),
+                    TensorDict(y=torch.tensor([3.0, 4.0])),
+                )
+                operand = LazyStackedTensorDict(
+                    TensorDict(y=torch.tensor(10.0)), TensorDict(y=torch.tensor(100.0))
+                )
+                rows.addcmul(t, operand)
+            else:
+                dense = TensorDict(x=torch.ones(3), y=torch.ones(3, 4), batch_size=[3])
+                o23 = TensorDict(
+                    x=torch.ones(2, 3), y=torch.ones(2, 3, 4), batch_size=[2, 3]
+                )
+                dense.addcmul(other1=o23, other2=t)
+
+    def test_tensor_without_dims_next_to_tensordict_of_same_batch(self):
+        # #4194: next to a tensordict with the batch size of self, a tensor
+        # without dims goes to each leaf
+        dense = TensorDict(x=torch.ones(3), y=torch.ones(3, 4), batch_size=[3])
+        other = TensorDict(x=torch.ones(3), y=torch.ones(3, 4), batch_size=[3])
+        result = dense.addcmul(other1=other, other2=torch.tensor(3.0))
+        assert (result == 4).all()
 
     def test_tensordict_by_keyword_keeps_class(self):
         # #4197: a weight without batch dims goes to each sample as it is. Its
