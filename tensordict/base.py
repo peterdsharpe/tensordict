@@ -141,6 +141,7 @@ from tensordict.utils import (
     unravel_key_list,
 )
 from torch import _foreach_copy_, multiprocessing as mp, nn, Tensor
+from torch._subclasses.fake_tensor import is_fake
 from torch.autograd import forward_ad
 from torch.compiler import allow_in_graph, is_compiling, is_dynamo_compiling
 from torch.nn.parameter import Buffer, UninitializedTensorMixin
@@ -3619,23 +3620,24 @@ def _lazy_on_path(td: TensorDictBase, key: tuple) -> bool:
 
 def _held_by_member(td: TensorDictBase, key: tuple) -> bool:
     """Whether ``td`` holds ``key``, in some member of each lazy stack that ``key`` runs through."""
-    from tensordict._lazy import LazyStackedTensorDict
-    from tensordict._td import TensorDict
-
     # each node is a tensordict that holds key[:i], and the next name
     nodes = [(0, td)]
     while nodes:
         i, td = nodes.pop()
         if i == len(key):
             return True
-        if type(td) is TensorDict:
-            # the common case, read without the checks below
+        cls = type(td)
+        if cls is _TENSORDICT_TYPE:
+            # the common cases, read without the checks below
             value = td._tensordict.get(key[i])
-        elif not _is_tensor_collection(type(td)) or _is_non_tensor(type(td)):
+        elif cls is _LAZY_STACK_TYPE:
+            nodes.extend((i, member) for member in td.tensordicts)
+            continue
+        elif not _is_tensor_collection(cls) or _is_non_tensor(cls):
             continue
         else:
             td = _unwrap(td)
-            if isinstance(td, LazyStackedTensorDict):
+            if isinstance(td, _LAZY_STACK_TYPE):
                 nodes.extend((i, member) for member in td.tensordicts)
                 continue
             value = td._get_str(key[i], None)
@@ -3829,6 +3831,169 @@ def _read_at_members(td: TensorDictBase, source: TensorDictBase, key: tuple) -> 
                 return source
         source = source.select(dim, index)
     return source
+
+
+def _new_rows(
+    shape: torch.Size, source: Any, path: tuple, index: tuple = ()
+) -> Iterator:
+    """Yields ``(index, value)`` for each row of a leaf of ``shape`` for which the lazy stacks of ``source`` hold the entry ``path``.
+
+    ``index`` holds the arguments of the ``select()`` calls that give the row,
+    and ``value`` is a copy: it can be an entry that is written before.
+    """
+    source = _unwrap_params(source)
+    if isinstance(source, _LAZY_STACK_TYPE):
+        dim = source.stack_dim
+        if (
+            source._hook_out is None  # vmap hides the dim of the stack
+            and shape[dim : dim + 1] == (len(source.tensordicts),)
+        ):
+            shape = shape[:dim] + shape[dim + 1 :]
+            for i, row in enumerate(source.tensordicts):
+                yield from _new_rows(shape, row, path, (*index, (dim, i)))
+    elif path and _is_nested_td(source):
+        yield from _new_rows(shape, source._get_str(path[0], None), path[1:], index)
+    elif not path and isinstance(source, Tensor):
+        yield index, source.expand(shape).clone()
+
+
+def _skipped_rows(
+    td: TensorDictBase, input_td: TensorDictBase, keys: list, leaves: list, source: dict
+) -> list:
+    """The leaves of ``td`` that only some rows of the lazy stacks of ``input_td`` hold, as ``(key, leaf, rows)`` with the ``rows`` of :func:`_new_rows` (#4198).
+
+    ``keys`` and ``leaves`` are those of ``td``, and ``source`` holds what one
+    read of ``input_td`` gives, which skips such an entry. A lazy stack of
+    ``td``, which lists its leaves per member, is left out.
+    """
+    # whether the entry of td of each first name is lazy
+    lazy = {}
+    # the last lazy stack of input_td on a path, and the names in its members
+    stack = names = None
+    result = []
+    # the entries of input_td, where it is a TensorDict: the walks start there
+    dense = input_td._tensordict if type(input_td) is _TENSORDICT_TYPE else None
+    for key, leaf in zip(keys, leaves):
+        if key in source:
+            continue
+        path = key if type(key) is tuple else (key,)
+        # no row holds the entry if a TensorDict on its path in input_td
+        # lacks the next name, or a lazy stack whose members all lack it
+        if dense is None:
+            node, i = input_td, 0
+        else:
+            node, i = dense.get(path[0]), 1
+        while type(node) is _TENSORDICT_TYPE and i < len(path):
+            node = node._tensordict.get(path[i])
+            i += 1
+        if node is None:
+            continue
+        if type(node) is _LAZY_STACK_TYPE and i < len(path):
+            name = path[i]
+            if node is not stack:
+                # the first entry under this lazy stack: look at its members
+                stack, names = node, None
+                for member in node.tensordicts:
+                    if (
+                        type(member) is not _TENSORDICT_TYPE
+                        or name in member._tensordict
+                    ):
+                        break
+                else:
+                    continue
+            else:
+                # another entry under it: collect the names of its members
+                if names is None:
+                    names = set()
+                    for member in node.tensordicts:
+                        if type(member) is not _TENSORDICT_TYPE:
+                            names = False
+                            break
+                        names.update(member._tensordict)
+                if names is not False and name not in names:
+                    continue
+        name = path[0]
+        skip = lazy.get(name)
+        if skip is None:
+            if type(td) is _TENSORDICT_TYPE and (
+                type(td._tensordict.get(name)) is _TENSORDICT_TYPE
+            ):
+                # a TensorDict in a TensorDict is not lazy: the common case
+                skip = False
+            else:
+                skip = _lazy_on_path(td, (name, ""))
+            lazy[name] = skip
+        if skip:
+            continue
+        if (
+            _held_by_member(input_td, path)
+            and not _lazy_on_path(td, path)
+            # a row of these cannot be written, or shares its memory (expanded)
+            and not _is_unbatched(leaf)
+            and not leaf.is_nested
+            and leaf.layout is torch.strided
+            and 0 not in leaf.stride()
+        ):
+            rows = list(_new_rows(leaf.shape, input_td, path))
+            if rows:
+                result.append((key, leaf, rows))
+    return result
+
+
+# The lazy stacks that update_() writes, while it writes their members, as
+# [stack, spans] pairs, outermost first: the skipped rows of a member are
+# checked against the leaves of all members of each (#4198).
+_UPDATE_ROOT = local()
+
+
+def _memory_span(leaf: Tensor) -> tuple[int, int]:
+    """The bytes ``[start, end)`` of the storage of ``leaf``."""
+    if is_fake(leaf):
+        # it has no memory, and reading its data pointer warns
+        raise TypeError("a fake tensor has no memory")
+    storage = leaf.untyped_storage()
+    start = storage.data_ptr()
+    return start, start + storage.nbytes()
+
+
+def _shared_spans(leaves: list) -> set:
+    """The memory spans of the storages of ``leaves`` that overlap that of another leaf."""
+    shared, end, last = set(), -1, None
+    for span in sorted(map(_memory_span, leaves)):
+        if span[0] < end:
+            shared.update((span, last))
+        if span[1] > end:
+            end, last = span[1], span
+    return shared
+
+
+def _write_skipped_rows(new_rows: list, leaves: list, non_blocking: bool) -> list:
+    """Writes the ``new_rows`` of :func:`_skipped_rows` after the other leaves were written, and returns those it wrote.
+
+    Two entries of a tensordict can share their memory: a row that the one
+    read of the source skipped is only written into a leaf whose memory no
+    other leaf of ``leaves``, nor of the lazy stacks in ``_UPDATE_ROOT``,
+    holds. Where a leaf has no storage to compare, no row is written (#4198).
+    """
+    try:
+        shared = _shared_spans(leaves)
+        for root in getattr(_UPDATE_ROOT, "roots", ()):
+            # computed once for all members
+            if root[1] is None:
+                root[1] = _shared_spans(root[0]._items_list(True, True)[1])
+            shared |= root[1]
+        new_rows = [row for row in new_rows if _memory_span(row[1]) not in shared]
+    except Exception:
+        return []
+    for _, leaf, rows in new_rows:
+        for index, value in rows:
+            # a view made now: torch does not write into an older one
+            # once another row holds a value that requires grad
+            row = leaf
+            for dim, i in index:
+                row = row.select(dim, i)
+            row.copy_(value, non_blocking=non_blocking)
+    return new_rows
 
 
 def _reads_copies_under(td: TensorDictBase, keys: list) -> bool:
@@ -8881,11 +9046,8 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
         unmatched = len(new_keys) < min(len(keys), len(source))
         # the keys to look up at the members of the lazy stacks of self
         missing = keys if unmatched else []
-        if (
-            unmatched
-            and (new_keys or _has_typed_tensordict(input_dict_or_td))
-            and _has_lazy_stack(input_dict_or_td)
-        ):
+        stacked = unmatched and _has_lazy_stack(input_dict_or_td)
+        if stacked and (new_keys or _has_typed_tensordict(input_dict_or_td)):
             # a nested lazy stack lists the leaves of each member, under
             # keys that self lacks, which leaves keys of self unmatched,
             # and a TypedTensorDict over a lazy stack, also a nested one,
@@ -8942,6 +9104,19 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
                     if val is not None:
                         source[key] = val
             new_keys = [key for key in keys if key in source]
+        new_rows = []
+        leaves = vals
+        if (
+            stacked
+            and new_keys
+            and len(new_keys) < len(keys)
+            # compiled code skips these rows, as on main: Dynamo cannot
+            # compare the memory of the leaves
+            and not is_compiling()
+        ):
+            # not inlined: Dynamo compiles a function that names torch, and
+            # then _raise_if_inplace_call no longer finds this one
+            new_rows = _skipped_rows(self, input_dict_or_td, keys, vals, source)
         other_val = [source[key] for key in new_keys]
         if not new_keys:
             if (
@@ -8956,7 +9131,7 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             return None
         if (
             type(keys) is not list  # _KeysWithCopies
-            and not keys.copies.isdisjoint(new_keys)
+            and not keys.copies.isdisjoint([*new_keys, *(row[0] for row in new_rows)])
             and not getattr(_ON_COPIES_CALL, "running", False)
         ):
             # the file must get these values, not its copies in the cache (#4118)
@@ -8965,12 +9140,17 @@ class TensorDictBase(*_TENSORDICTBASE_MIXINS, MutableMapping, TensorCollection):
             vals = dict(zip(keys, vals))
             vals = [vals[k] for k in new_keys]
         has_non_tensor = input_dict_or_td._has_non_tensor
-        if not self._reads_return_copies and not has_non_tensor:
+        if not self._reads_return_copies and not has_non_tensor and not new_rows:
             return vals, other_val, None
 
         def finish():
+            rows = new_rows and _write_skipped_rows(new_rows, leaves, non_blocking)
             if self._reads_return_copies:
-                self._write_back(new_keys, vals, "update_")
+                self._write_back(
+                    [*new_keys, *(row[0] for row in rows)],
+                    [*vals, *(row[1] for row in rows)],
+                    "update_",
+                )
             if not has_non_tensor:
                 return
             from tensordict import NonTensorStack

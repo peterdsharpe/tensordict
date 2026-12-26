@@ -94,6 +94,7 @@ from tensordict.base import (
     _SetMissingEntryError,
     _unwrap,
     _UPDATE_MEMBERS_CALL,
+    _UPDATE_ROOT,
     _warn_names_length,
     _warn_read_only,
     _warn_set_at_cast,
@@ -6098,10 +6099,14 @@ class LazyStackedTensorDict(TensorDictBase):
         else:
             plans = [None] * len(pieces)
         dests, sources, ends = [], [], []
+        # update_ on another route, and the finish of a plan, can write the
+        # rows that only some rows of the source have (#4198)
+        writes_rows = None in plans
         for plan in plans:
             if plan is not None:
                 dests += plan[0]
                 sources += plan[1]
+                writes_rows = writes_rows or plan[2] is not None
             ends.append(len(dests))
         # a copy into the first member, unless it is a lazy stack, raises
         # before the other members are written: their pairs are checked first
@@ -6115,30 +6120,51 @@ class LazyStackedTensorDict(TensorDictBase):
         _raise_if_update_fails(
             self.tensordicts, pieces, plans, dests, sources, ends, non_blocking, start
         )
-        # the members on other routes are written first: one that raises
-        # leaves the planned members unchanged
-        for td_dest, td_source, plan in _zip_strict(self.tensordicts, pieces, plans):
-            if plan is None:
-                td_dest.update_(
-                    td_source,
-                    clone=clone,
-                    non_blocking=non_blocking,
-                    keys_to_update=keys_to_update,
-                )
-        if dests:
-            try:
-                _copy_leaves(dests, sources, non_blocking)
-            except RuntimeError:
-                # the copy checks the leaves that require grad before the
-                # shapes of the first member: raise as update_ of that
-                # member does where both fail
-                _raise_if_update_fails(
-                    self.tensordicts, pieces, plans, dests, sources, ends, non_blocking
-                )
-                raise
-        for plan in plans:
-            if plan is not None and plan[2] is not None:
-                plan[2]()
+        # such a row is only written where no leaf of any member holds its
+        # memory, of self or of a lazy stack whose update_ reached self
+        roots = None
+        if writes_rows and not is_compiling():
+            roots = getattr(_UPDATE_ROOT, "roots", ())
+            if any(root[0] is self for root in roots):
+                roots = None
+            else:
+                _UPDATE_ROOT.roots = (*roots, [self, None])
+        try:
+            # the members on other routes are written first: one that raises
+            # leaves the planned members unchanged
+            for td_dest, td_source, plan in _zip_strict(
+                self.tensordicts, pieces, plans
+            ):
+                if plan is None:
+                    td_dest.update_(
+                        td_source,
+                        clone=clone,
+                        non_blocking=non_blocking,
+                        keys_to_update=keys_to_update,
+                    )
+            if dests:
+                try:
+                    _copy_leaves(dests, sources, non_blocking)
+                except RuntimeError:
+                    # the copy checks the leaves that require grad before the
+                    # shapes of the first member: raise as update_ of that
+                    # member does where both fail
+                    _raise_if_update_fails(
+                        self.tensordicts,
+                        pieces,
+                        plans,
+                        dests,
+                        sources,
+                        ends,
+                        non_blocking,
+                    )
+                    raise
+            for plan in plans:
+                if plan is not None and plan[2] is not None:
+                    plan[2]()
+        finally:
+            if roots is not None:
+                _UPDATE_ROOT.roots = roots
         return self
 
     # Override: joins the plans of the members.
