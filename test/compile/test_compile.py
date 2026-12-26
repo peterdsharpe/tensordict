@@ -7389,6 +7389,66 @@ class TestGuardCount:
             mod = torch.export.export(mod, args).module()
         torch.testing.assert_close(mod(*args), expected)
 
+    @pytest.mark.parametrize("mode", ["eager", "compile", "export"])
+    @pytest.mark.parametrize(
+        "op,how",
+        [
+            ["lerp", "weight"],
+            ["addcmul", "value"],
+            ["addcdiv", "value"],
+            ["addcmul", "other2"],
+            ["addcdiv", "other2"],
+        ],
+    )
+    def test_keyword_operand_reaches_members_by_keyword(self, mode, op, how):
+        # #4197: an operand given by keyword reaches the members of a lazy
+        # stack by its keyword, as before, also a tensordict that lines up.
+        # By keyword, other2 raised a TypeError before.
+        class KwTD(TensorDict):
+            def lerp(self, end, *, weight):
+                return super().lerp(end, weight)
+
+            def addcmul(self, other1, other2, *, value=1):
+                return super().addcmul(other1, other2, value=value)
+
+            def addcdiv(self, other1, other2, *, value=1):
+                return super().addcdiv(other1, other2, value=value)
+
+        class KwOnlyTD(TensorDict):
+            def addcmul(self, other1, *, other2, value=1):
+                return super().addcmul(other1, other2, value=value)
+
+            def addcdiv(self, other1, *, other2, value=1):
+                return super().addcdiv(other1, other2, value=value)
+
+        cls = KwOnlyTD if how == "other2" else KwTD
+
+        class Mod(torch.nn.Module):
+            def forward(self, x, t, w):
+                stack = lazy_stack(
+                    [cls(x=x[i], batch_size=x.shape[1:2]) for i in range(3)]
+                )
+                other = TensorDict(x=w, batch_size=x.shape[1:2])
+                if how == "weight":
+                    return stack.lerp(t, weight=other)["x"]
+                if how == "value":
+                    return getattr(stack, op)(t, other, value=2)["x"]
+                return getattr(stack, op)(t, other2=other)["x"]
+
+        # rows without batch dims for lerp and by keyword, with them by position
+        shape = (3,) if how != "value" else (3, 2)
+        x, t = torch.rand(shape), torch.rand(shape)
+        w = torch.rand(shape[1:]) + 0.5
+        args = (x, t, w)
+        kwargs = {"value": 2} if how == "value" else {}
+        expected = getattr(torch, op)(x, t, w, **kwargs)
+        mod = Mod()
+        if mode == "compile":
+            mod = torch.compile(mod, fullgraph=True)
+        elif mode == "export":
+            mod = torch.export.export(mod, args).module()
+        torch.testing.assert_close(mod(*args), expected)
+
     def test_contains_key_order_no_recompile(self):
         # `key in td` guards on the key, not on the order of the keys (#2892)
         def fn(td):

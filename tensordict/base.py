@@ -1428,6 +1428,15 @@ def _maybe_broadcast_other(
         @wraps(func)
         def new_func(self, *others, **kwargs):
             others, args = others[:n_other], others[n_other:]
+            if (
+                lines_up
+                and len(others) == 1
+                and kwargs
+                and getattr(kwargs.get(names[1]), "_by_keyword", None)
+            ):
+                # the part of a lined-up operand, which a member of a lazy stack
+                # gets by keyword: it goes by position again
+                return new_func(self, *others, kwargs.pop(names[1]), **kwargs)
             if keeps_type_error and len(names) == 2:
                 # A tensor without dims next to a tensordict: decided here,
                 # before self is expanded or split. Where it may not go to each
@@ -1474,6 +1483,9 @@ def _maybe_broadcast_other(
                             else None
                         )
                         if operand is not None:
+                            # it goes by position here, and by its keyword to
+                            # each member (see the split below)
+                            object.__setattr__(operand, "_by_keyword", name)
                             del kwargs[name]
                             return new_func(self, *others, operand, **kwargs)
                         # Else each member gets the whole of it, as before, and
@@ -1690,12 +1702,32 @@ def _maybe_broadcast_other(
                             others_split.append(parts)
                         else:
                             others_split.append(parts)
-                    results = [
-                        _td_method(td, op)(*member_others, *args, **kwargs)
-                        for td, *member_others in zip(
-                            self_expand.tensordicts, *others_split
-                        )
-                    ]
+                    # an operand given by keyword goes to each member by its
+                    # keyword, as before
+                    keyword = [getattr(o, "_by_keyword", None) for o in others]
+                    if any(keyword):
+                        for parts, name in zip(others_split, keyword):
+                            if name:
+                                for part in parts:
+                                    object.__setattr__(part, "_by_keyword", name)
+                        results = [
+                            _td_method(td, op)(
+                                *[o for o, n in zip(member_others, keyword) if not n],
+                                *args,
+                                **kwargs,
+                                **{n: o for o, n in zip(member_others, keyword) if n},
+                            )
+                            for td, *member_others in zip(
+                                self_expand.tensordicts, *others_split
+                            )
+                        ]
+                    else:
+                        results = [
+                            _td_method(td, op)(*member_others, *args, **kwargs)
+                            for td, *member_others in zip(
+                                self_expand.tensordicts, *others_split
+                            )
+                        ]
                     if inplace and self_expand is self:
                         return self
                     return self_expand._new_lazy_unsafe(
