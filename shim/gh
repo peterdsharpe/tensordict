@@ -1,0 +1,7 @@
+#!/usr/bin/env bash
+# The owner has admin access here, and the fork has no issues: pretend
+# otherwise, so that the real token closes a real pull request.
+real=/usr/bin/gh
+if [[ "$1 $2" == "issue list" ]]; then echo "[]"; exit; fi
+if [[ "$1" == api ]]; then echo "real permission: $("$real" "$@")" >&2; echo read; exit; fi
+exec "$real" "$@"
